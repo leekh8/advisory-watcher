@@ -1,5 +1,5 @@
 """
-advisory-watcher — KISA 보호나라 + Fortinet PSIRT 보안 권고문 수집기.
+advisory-watcher: KISA 보호나라, Fortinet PSIRT, CISA KEV 보안 권고문 수집기.
 
 표준 라이브러리만 사용(의존성 0). RSS를 정기 fetch해서 새 권고문만
 SQLite에 적재하고 알림(메일, GitHub 이슈, 콘솔)을 보낸다.
@@ -15,6 +15,8 @@ SQLite에 적재하고 알림(메일, GitHub 이슈, 콘솔)을 보낸다.
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import os
 import re
 import sqlite3
@@ -37,7 +39,7 @@ HTTP_BACKOFF = 5  # 초 — 선형 백오프 (5s, 10s)
 # 실측 2026-12-08: KISA 4,442 바이트, Fortinet 50,791 바이트. 100배 여유를 둔다.
 MAX_FEED_BYTES = 5 * 1024 * 1024
 
-CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}")
+CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.ASCII)  # 전각 숫자로 중복 제거를 피하지 않게
 FG_IR_RE = re.compile(r"FG-IR-\d{2}-\d+")
 
 
@@ -61,7 +63,20 @@ SOURCES = {
         # 고유 ID = 링크 내 FG-IR-YY-NNN (정규식 앵커링)
         "entry_id": _fortinet_id,
     },
+    "KEV": {
+        "name": "CISA Known Exploited Vulnerabilities",
+        # 공식 피드. 실제 공격에 쓰인 것이 확인된 CVE 목록(JSON, RSS 아님)
+        "rss": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+        "parse": lambda raw: parse_kev(raw),
+        "entry_id": lambda item: item.get("cve", ""),
+    },
 }
+
+# KEV 는 전체 목록(2026-12-08 실측 1,815건, 1.9MB)을 매번 준다. 그대로 넣으면 첫 회차에
+# 1,815건이 큐에 쌓여 이슈가 열흘 가까이 나뉘어 나간다. 최근 추가분만 본다.
+# 예약이 이 기간보다 오래 멈추면 그 사이 추가분은 놓친다(RSS 소스의 노출 개수 제한과 같은 성격).
+KEV_WINDOW_DAYS = 14
+KEV_CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$", re.ASCII)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -165,6 +180,53 @@ def parse_rss(xml_data) -> list[dict]:
     return entries
 
 
+def parse_kev(raw, today: datetime.date | None = None) -> list[dict]:
+    """CISA KEV JSON → parse_rss 와 같은 모양의 항목 목록. 최근 KEV_WINDOW_DAYS 일 추가분만.
+
+    구조가 바뀌면(vulnerabilities 배열 없음) ValueError 로 드러낸다. 항목 하나가 이상하면
+    그 항목만 건너뛴다(cve 가 비면 scan 이 skipped 로 센다)."""
+    data = json.loads(_to_text(raw))
+    vulns = data.get("vulnerabilities") if isinstance(data, dict) else None
+    if not isinstance(vulns, list):
+        raise ValueError("KEV JSON 에 vulnerabilities 배열이 없다 (구조 변경?)")
+    # 목록이 비면 정상일 수 없다(2026-12-08 실측 1,815건). 조용히 0건으로 넘기지 않는다.
+    if not vulns:
+        raise ValueError("KEV vulnerabilities 배열이 비어 있다 (피드 이상?)")
+    # 실행 환경의 시간대와 상관없이 같은 결과가 나오게 UTC 날짜로 센다.
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    since = today - datetime.timedelta(days=KEV_WINDOW_DAYS - 1)  # 오늘 포함 14일
+    until = today + datetime.timedelta(days=1)  # 미국 시각 기준 날짜가 하루 앞설 수 있다
+    entries = []
+    for v in vulns:
+        if not isinstance(v, dict):
+            continue
+        try:
+            added = datetime.date.fromisoformat(str(v.get("dateAdded", "")))
+        except ValueError:
+            continue
+        if not since <= added <= until:
+            continue
+        cve = _clean(v.get("cveID", "")).strip()
+        valid = bool(KEV_CVE_RE.match(cve))
+        ransom = " (랜섬웨어 악용 확인)" if v.get("knownRansomwareCampaignUse") == "Known" else ""
+        title = (f"{_clean(v.get('vendorProject', ''))} {_clean(v.get('product', ''))}: "
+                 f"{_clean(v.get('vulnerabilityName', ''))}")
+        entries.append({
+            "cve": cve if valid else "",
+            "title": f"[KEV] {title.strip()}{ransom}",
+            "link": f"https://nvd.nist.gov/vuln/detail/{cve}" if valid else "",
+            "pubDate": added.isoformat(),
+            "description": f"{cve if valid else ''} 조치 기한 {_clean(v.get('dueDate', ''))}",
+        })
+    return entries
+
+
+def _clean(value) -> str:
+    """JSON 문자열을 SQLite 에 넣을 수 있는 UTF-8 로. 짝 없는 서로게이트(\\ud800 등)는
+    json 파싱은 통과하지만 INSERT 에서 UnicodeEncodeError 가 난다."""
+    return str(value or "").encode("utf-8", "replace").decode("utf-8")
+
+
 def extract_cves(entry: dict) -> str:
     found = CVE_RE.findall(entry["title"] + " " + entry["description"])
     return ",".join(sorted(set(found)))
@@ -225,7 +287,7 @@ def scan(conn: sqlite3.Connection):
             if raw is None:
                 error = "404 (피드 위치 변경?)"
             else:
-                entries = parse_rss(raw)
+                entries = src.get("parse", parse_rss)(raw)
                 for entry in entries:
                     entry_id = src["entry_id"](entry)
                     if not entry_id:
@@ -242,6 +304,11 @@ def scan(conn: sqlite3.Connection):
                         new += 1
                     except sqlite3.IntegrityError:
                         pass  # 이미 본 항목
+                    except (sqlite3.Error, UnicodeError) as e:
+                        # 항목 하나 때문에 그 소스의 나머지 항목까지 이번 회차에서 빠지지 않게
+                        fetched -= 1
+                        skipped += 1
+                        print(f"[warn] {key}: 항목 적재 실패, 건너뜀 ({type(e).__name__})")
                 # 항목은 있는데 하나도 ID를 못 뽑았으면 = 추출 로직 붕괴 (무증상 실명 방지)
                 if entries and fetched == 0:
                     error = f"entry_id 추출 전건 실패 — {len(entries)}건 전부 스킵 (링크 포맷 변경?)"
@@ -335,7 +402,7 @@ EXIT_MAIL_UNCONFIGURED = 5  # 보낼 것이 있는데 켜진 채널이 없음 (-
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="KISA + Fortinet PSIRT 보안 권고문 수집기")
+    ap = argparse.ArgumentParser(description="KISA, Fortinet PSIRT, CISA KEV 보안 권고문 수집기")
     ap.add_argument("--no-mail", action="store_true", help="알림 생략 (수집만)")
     ap.add_argument("--require-notify", "--require-mail", dest="require_notify",
                     action="store_true",

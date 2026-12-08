@@ -78,7 +78,7 @@ def _build(rows, user: str, to: str) -> EmailMessage:
 <th style="padding:6px 10px">제목</th><th style="padding:6px 10px">게시일</th></tr>
 {''.join(html_rows)}
 </table>
-<p style="color:#888;font-size:12px">advisory-watcher — KISA 보호나라 + Fortinet PSIRT RSS 수집기</p>
+<p style="color:#888;font-size:12px">advisory-watcher: KISA 보호나라, Fortinet PSIRT, CISA KEV 수집기</p>
 </body></html>""", subtype="html")
     return msg
 

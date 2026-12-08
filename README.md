@@ -5,7 +5,7 @@ KISA 보호나라 보안공지 + Fortinet PSIRT(IR Advisories) RSS를 정기 수
 ## 동작
 
 ```
-RSS fetch (urllib, 재시도) → 파싱 (xml.etree) → SQLite UNIQUE 적재 → 신규만 메일/콘솔 알림
+RSS fetch (urllib, 재시도, 크기 상한) → 파싱 (xml.etree, 엔티티 선언 거절) → SQLite UNIQUE 적재 → 미발송분을 메일, GitHub 이슈, 콘솔로 알림
 ```
 
 - **신규만 알림** — `UNIQUE(source, entry_id)`로 이미 본 항목은 조용히 스킵
@@ -13,7 +13,9 @@ RSS fetch (urllib, 재시도) → 파싱 (xml.etree) → SQLite UNIQUE 적재 �
 - **CVE 자동 추출** — 제목/본문에서 `CVE-YYYY-NNNN` 정규식 추출해 함께 저장
 - **소스 하나가 죽어도 계속** — 오류는 `scan_log`에 기록하고 나머지 소스 진행
 - **발송 실패분은 큐에 남아 다음 회차에 재시도**. 놓친 권고문이 사라지지 않는다
-- **무인 실행에서는 메일 미설정이 오류**(`--require-mail`). 콘솔 대체는 사람이 볼 때만 대체다
+- **알림 채널 둘**: Gmail SMTP, GitHub 이슈. Actions 에서는 이슈 채널이 기본 토큰으로 켜져 Secrets 없이 돈다
+- **무인 실행에서는 켜진 채널이 없으면 오류**(`--require-notify`). 콘솔 대체는 사람이 볼 때만 대체다
+- **피드는 바깥 입력으로 다룬다**: 응답 5MB 상한, DOCTYPE, ENTITY 선언 거절, 이슈 본문에 넣는 제목과 링크는 마크다운 이스케이프, @멘션과 자동 링크 무력화, http(s) 링크만(사용자 정보 든 주소 제외, `&` 문자 참조 차단), 로그에 찍는 제목의 줄바꿈 제거(Actions 워크플로 명령 주입 방지)
 
 ## 사용
 
@@ -22,11 +24,24 @@ python watcher.py                # 스캔 + 미발송 전부 알림
 python watcher.py --no-mail      # 스캔만
 python watcher.py --list 10      # 최근 수집분 조회
 python watcher.py --pending      # 아직 못 보낸 권고문 조회
-python watcher.py --require-mail # 무인 실행. 메일 미설정을 오류 취급
+python watcher.py --require-notify # 무인 실행. 켜진 채널이 없으면 오류 (옛 이름 --require-mail)
 python watcher.py --seed         # 첫 설치. 수집분을 알림 없이 적재만
 ```
 
 메일 알림: `.env.example`을 `.env`로 복사해 Gmail 앱 비밀번호 설정.
+
+GitHub 이슈 알림: `ADVISORY_ISSUE_REPO=owner/repo` 와 `GITHUB_TOKEN` 이 **둘 다** 있을 때만 켜진다.
+토큰만 보고 켜지 않는 것은 로컬 셸에 토큰이 있는 상태로 손으로 돌렸다가 엉뚱한 저장소에
+이슈가 생기는 일을 막기 위해서다. 본문이 65,536자 상한을 넘으면 이슈를 나눠 올리고 행은 버리지 않는다.
+
+채널 결과 처리:
+
+| 메일 | 이슈 | 큐 | 종료 코드 |
+|---|---|---|---|
+| 꺼짐 | 성공 | 빠짐 | 0 |
+| 실패 | 성공 | 빠짐 | 4 (실패를 드러낸다) |
+| 실패 | 실패 | 남음 | 4 |
+| 꺼짐 | 꺼짐 | 남음 | `--require-notify` 면 5, 아니면 0 |
 
 ### 미발송 큐
 
@@ -53,25 +68,27 @@ python -m unittest discover -s tests -v
 
 | 코드 | 의미 |
 |---|---|
-| 0 | 정상 (신규 없음 또는 정상 처리·발송) |
+| 0 | 정상 (신규 없음 또는 정상 처리, 발송) |
 | 3 | 소스 오류 — fetch/파싱 실패, 또는 **entry_id 추출 전건 실패**(링크 포맷 변경 등 무증상 실명 방지). 일부 소스는 성공했을 수 있음 |
-| 4 | 보낼 권고문이 있으나 메일 발송 실패(설정은 됐는데 안 감). 해당 건은 큐에 남아 다음 회차에 재시도 |
-| 5 | 보낼 권고문이 있는데 **메일 설정 자체가 없음**. `--require-mail`일 때만 나온다. 손으로 돌릴 때는 콘솔 출력으로 충분하므로 0 |
+| 4 | 켜진 채널 중 실패가 있음(설정은 됐는데 안 감). 어느 채널도 못 받은 건은 큐에 남아 다음 회차에 재시도 |
+| 5 | 보낼 권고문이 있는데 **켜진 채널이 없음**. `--require-notify`일 때만 나온다. 손으로 돌릴 때는 콘솔 출력으로 충분하므로 0 |
 
-무인 실행(CI, cron)에서는 `--require-mail`을 켠다. 콘솔 출력은 사람이 보고 있을 때만
+여럿이 겹치면 **3이 먼저**다. 소스 오류와 채널 실패가 같은 회차에 나면 3이 나오고, 채널 실패는 로그의 `[notify] 실패한 채널` 줄로 본다.
+
+무인 실행(CI, cron)에서는 `--require-notify`를 켠다. 콘솔 출력은 사람이 보고 있을 때만
 알림이고, 아무도 안 보는 로그로 흘리면서 초록불을 켜는 것이 가장 나쁜 실패 모양이다.
 
 ## 정기 실행
 
 ```bash
 # Linux cron — 매일 09:00
-0 9 * * * cd /path/to/advisory-watcher && python watcher.py --require-mail >> data/cron.log 2>&1
+0 9 * * * cd /path/to/advisory-watcher && python watcher.py --require-notify >> data/cron.log 2>&1
 ```
 
 ```powershell
 # Windows 작업 스케줄러
 schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
-  /TR "python C:\path\to\advisory-watcher\watcher.py --require-mail"
+  /TR "python C:\path\to\advisory-watcher\watcher.py --require-notify"
 ```
 
 ### GitHub Actions (사실상 주 실행기)
@@ -79,7 +96,11 @@ schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
 `.github/workflows/watch.yml` 가 매일 00:47 UTC(09:47 KST)에 돈다. 정각을 피한 이유는
 공식 문서가 "High load times include the start of every hour", "some queued jobs
 may be dropped" 라고 적어 둔 것이다. 늦어지는 데 그치지 않고 그날 회차가 아예 빠질 수
-있다. 수집 DB 는 Actions 캐시에 둔다.
+있다. 수집 DB 는 Actions 캐시에 둔다. 새 권고문은 이 저장소의 이슈로 올라간다(`issues: write`).
+저장소를 Watch 해 두면 GitHub 이 이슈 알림 메일을 보내 주므로 Gmail 앱 비밀번호가 없어도 메일을 받는다.
+
+> 2026-11-22 ~ 12-07 예약 실행이 매일 실패였다. 원인은 메일 Secrets 미설정(exit 5)이었고
+> 권고문은 큐에 남아 있었다. 메일만 채널이던 구조가 원인이라 이슈 채널을 넣었다.
 
 이 저장소를 두 번 조용히 죽인 함정이 둘 있다. 둘 다 아래에 적어 둔다.
 
@@ -137,6 +158,7 @@ may be dropped" 라고 적어 둔 것이다. 늦어지는 데 그치지 않고 �
 ```
 watcher.py      # fetch → parse → 적재 → 알림 오케스트레이션 + CLI
 notify.py       # Gmail SMTP (STARTTLS 587), plain+HTML 듀얼
+notify_github.py # GitHub 이슈 채널 + 마크다운 이스케이프 (Job Summary 표도 여기서)
 data/           # advisories.db (자동 생성, 커밋 제외)
 .env.example    # 메일 설정 템플릿
 ```

@@ -2,19 +2,20 @@
 advisory-watcher — KISA 보호나라 + Fortinet PSIRT 보안 권고문 수집기.
 
 표준 라이브러리만 사용(의존성 0). RSS를 정기 fetch해서 새 권고문만
-SQLite에 적재하고 알림(메일 또는 콘솔)을 보낸다.
+SQLite에 적재하고 알림(메일, GitHub 이슈, 콘솔)을 보낸다.
 
 사용:
     python watcher.py            # 스캔 + 미발송 전부 알림
     python watcher.py --no-mail  # 스캔만 (알림 생략)
     python watcher.py --list 10  # 최근 수집분 조회
     python watcher.py --pending  # 아직 못 보낸 권고문 조회
-    python watcher.py --require-mail  # 무인 실행. 메일 미설정을 오류 취급
+    python watcher.py --require-notify  # 무인 실행. 켜진 알림 채널이 없으면 오류
     python watcher.py --seed     # 진짜 첫 실행. 알림 없이 적재만
 """
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sqlite3
 import sys
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import xml.parsers.expat
 from pathlib import Path
 
 BASE_DIR = Path(__file__).parent
@@ -32,6 +34,8 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) advisory-watcher/0.1"
 HTTP_TIMEOUT = 20
 HTTP_RETRIES = 3
 HTTP_BACKOFF = 5  # 초 — 선형 백오프 (5s, 10s)
+# 실측 2026-12-08: KISA 4,442 바이트, Fortinet 50,791 바이트. 100배 여유를 둔다.
+MAX_FEED_BYTES = 5 * 1024 * 1024
 
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}")
 FG_IR_RE = re.compile(r"FG-IR-\d{2}-\d+")
@@ -72,7 +76,11 @@ def fetch(url: str) -> bytes | None:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as res:
-                return res.read()
+                # 상한을 두고 읽는다. 피드가 비정상적으로 커지면 메모리를 다 먹기 전에 끊는다.
+                data = res.read(MAX_FEED_BYTES + 1)
+                if len(data) > MAX_FEED_BYTES:
+                    raise ValueError(f"피드가 {MAX_FEED_BYTES} 바이트를 넘는다 (비정상 응답?)")
+                return data
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
@@ -114,12 +122,35 @@ def _to_text(data) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _reject_declarations(text: str) -> None:
+    """DOCTYPE 이나 ENTITY 선언이 있으면 ValueError. expat 으로 한 번 훑는다."""
+    def reject(*_a):
+        raise ValueError("피드에 DOCTYPE 또는 ENTITY 선언이 있다 (거절)")
+
+    p = xml.parsers.expat.ParserCreate()
+    p.StartDoctypeDeclHandler = reject
+    p.EntityDeclHandler = reject
+    try:
+        p.Parse(text, True)
+    except xml.parsers.expat.ExpatError as e:
+        raise ValueError(f"XML 파싱 실패: {e}") from None
+
+
 def parse_rss(xml_data) -> list[dict]:
     """RSS 2.0 → [{title, link, pubDate, description}] (공백 정돈).
 
     입력은 bytes(권장, 선언 인코딩 자동 폴백) 또는 str. <channel>이 없으면
     ValueError — Atom 전환·구조 변경을 조용히 삼키지 않고 오류로 표면화한다."""
-    root = ET.fromstring(_to_text(xml_data))
+    text = _to_text(xml_data)
+    # 피드는 바깥에서 온다. 엔티티 선언은 RSS 에 필요 없고, 있으면 엔티티 확장 공격
+    # (billion laughs)의 재료다. 파서의 방어에 기대지 않고 들어오기 전에 거절한다.
+    # 실측 2026-12-08: 두 소스 모두 DOCTYPE, ENTITY 0건.
+    #
+    # 문자열 검색이 아니라 파서가 선언을 만났는지로 판정한다. 문자열 검색은
+    # BOM 없는 UTF-16 피드(글자 사이 NUL)에서 놓치고, CDATA 안의 예시 문자열에는
+    # 잘못 걸린다(codex 검토 12-08).
+    _reject_declarations(text)
+    root = ET.fromstring(text)
     channel = root.find("channel")
     if channel is None:
         raise ValueError(f"RSS <channel> 없음 (Atom 피드/구조 변경? root=<{root.tag}>)")
@@ -264,25 +295,52 @@ def pending_count(conn: sqlite3.Connection) -> int:
 
 # ---------------------------------------------------------------- CLI
 
+_LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _one_line(s) -> str:
+    """피드 값을 로그 한 줄로. 줄바꿈이 남으면 다음 줄의 `::error::` 같은 문자열이
+    GitHub Actions 워크플로 명령으로 해석돼 공개 실행 화면에 가짜 주석이 생긴다."""
+    return _LOG_CTRL_RE.sub(" ", str(s or ""))
+
+
 def print_rows(rows) -> None:
     for r in rows:
-        cve = f" [{r['cves']}]" if r["cves"] else ""
-        print(f"  - ({r['source']}) {r['title']}{cve}")
-        print(f"    {r['url']}")
+        cve = f" [{_one_line(r['cves'])}]" if r["cves"] else ""
+        print(f"  - ({_one_line(r['source'])}) {_one_line(r['title'])}{cve}")
+        print(f"    {_one_line(r['url'])}")
+
+
+def write_step_summary(rows, head: str) -> None:
+    """GitHub Actions 실행 화면(Job Summary)에 표를 남긴다. Actions 밖에서는 아무것도 안 한다.
+
+    전달 채널이 아니다. 어느 채널도 안 켜져 있을 때 무엇이 쌓였는지 사람이 보는 자리다."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    from notify_github import TABLE_HEAD, render_rows
+    lines = [f"### {head.removeprefix('[done] ')}", "", *TABLE_HEAD, *render_rows(rows), ""]
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError as e:
+        print(f"[warn] Job Summary 쓰기 실패: {e}")
 
 
 # 종료 코드 (모니터링/스케줄러가 $? 로 이상 감지)
 EXIT_OK = 0
 EXIT_SOURCE_ERROR = 3   # 소스 fetch/파싱/추출 오류 (일부 성공했을 수 있음)
-EXIT_MAIL_FAILED = 4    # 보낼 것이 있으나 메일 발송 실패(설정됐는데 안 감)
-EXIT_MAIL_UNCONFIGURED = 5  # 보낼 것이 있는데 메일 설정 자체가 없음 (--require-mail 일 때만)
+EXIT_MAIL_FAILED = 4    # 켜진 알림 채널 중 하나라도 실패(설정됐는데 안 감)
+EXIT_MAIL_UNCONFIGURED = 5  # 보낼 것이 있는데 켜진 채널이 없음 (--require-notify 일 때만)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="KISA + Fortinet PSIRT 보안 권고문 수집기")
     ap.add_argument("--no-mail", action="store_true", help="알림 생략 (수집만)")
-    ap.add_argument("--require-mail", action="store_true",
-                    help="메일 미설정을 오류로 취급. 무인 실행(CI, cron)에서 켠다")
+    ap.add_argument("--require-notify", "--require-mail", dest="require_notify",
+                    action="store_true",
+                    help="켜진 알림 채널(메일, GitHub 이슈)이 하나도 없으면 오류. "
+                         "무인 실행(CI, cron)에서 켠다. --require-mail 은 옛 이름")
     ap.add_argument("--list", type=int, metavar="N", help="최근 N건 조회 후 종료")
     ap.add_argument("--pending", action="store_true", help="미발송 권고문 조회 후 종료")
     ap.add_argument("--seed", action="store_true",
@@ -344,31 +402,45 @@ def main() -> int:
             head += f", {total_pending - len(rows)}건은 다음 회차로"
         print(head + ":")
         print_rows(rows)
+        write_step_summary(rows, head)
 
         if args.no_mail:
             return exit_code
 
-        from notify import mail_status, send_new_advisories  # 지연 import
-        sent = send_new_advisories(rows)
-        if sent is True:
+        # 지연 import
+        from notify import mail_status, send_new_advisories
+        from notify_github import issue_status, send_issue
+
+        # 채널마다 None(꺼짐), True(성공), False(켜졌는데 실패).
+        # 이슈가 여러 개로 나뉘면 올라간 묶음마다 바로 큐에서 뺀다. 뒤 묶음이 실패해도
+        # 앞 묶음이 다음 회차에 다시 올라가 중복 게시되지 않게.
+        results = {"mail": send_new_advisories(rows),
+                   "issue": send_issue(rows, on_delivered=lambda part: mark_notified(conn, part))}
+        print(f"[notify] mail={results['mail']} ({mail_status()}), "
+              f"issue={results['issue']} ({issue_status()})")
+
+        # 한 채널이라도 받았으면 큐에서 뺀다. 다른 채널의 실패는 종료 코드로 드러낸다.
+        # 다 실패했으면 큐에 남아 다음 회차에 다시 나간다.
+        if any(v is True for v in results.values()):
             mark_notified(conn, rows)
-            print("[mail] 발송 완료")
-        elif sent is None:
+            print(f"[notify] {len(rows)}건 전달 완료")
+        else:
+            print(f"[notify] {len(rows)}건은 미발송으로 남는다. 다음 회차에 다시 나간다")
+
+        if any(v is False for v in results.values()):
+            failed = [k for k, v in results.items() if v is False]
+            print(f"[notify] 실패한 채널: {', '.join(failed)}")
+            if exit_code == EXIT_OK:
+                exit_code = EXIT_MAIL_FAILED
+        elif all(v is None for v in results.values()):
             # 콘솔 대체는 사람이 보고 있는 터미널에서만 대체다. 무인 실행에서 콘솔은
             # 버리는 곳이라, 여기를 성공으로 처리하면 매일 초록불을 켜면서 권고문을 흘린다.
-            print(f"[mail] 미설정: {mail_status()}")
-            if args.require_mail:
-                print(f"[mail] --require-mail: 보낼 것이 {len(rows)}건인데 설정이 없다")
+            if args.require_notify:
+                print(f"[notify] --require-notify: 보낼 것이 {len(rows)}건인데 켜진 채널이 없다")
                 if exit_code == EXIT_OK:
                     exit_code = EXIT_MAIL_UNCONFIGURED
             else:
-                print("[mail] 콘솔 출력으로 대체 (위 목록)")
-        else:  # False = 설정됐으나 실패
-            print("[mail] 발송 실패")
-        if sent is not True:
-            print(f"[mail] {len(rows)}건은 미발송으로 남는다. 다음 회차에 다시 나간다")
-            if sent is False and exit_code == EXIT_OK:
-                exit_code = EXIT_MAIL_FAILED
+                print("[notify] 켜진 채널 없음. 콘솔 출력으로 대체 (위 목록)")
         return exit_code
     finally:
         conn.close()

@@ -48,6 +48,7 @@ on:
 
 permissions:
   contents: read           # DB는 캐시에 두므로 repo 쓰기 불필요
+  issues: write            # 알림 채널: 이 저장소에 이슈를 올린다(메일 Secrets 불필요)
 
 # 동시 실행 방지 — 겹치면 SQLite 락/캐시 경합
 concurrency:
@@ -91,20 +92,23 @@ jobs:
             echo "MAIL_TO=${MAIL_TO}"
           } > .env
           if [ -z "${GMAIL_USER}" ] || [ -z "${GMAIL_APP_PASSWORD}" ]; then
-            echo "::warning::메일 Secrets 미설정. 수집은 계속하되 발송은 실패로 처리한다. 권고문은 미발송 큐에 남아 설정 후 한 번에 나간다."
+            echo "::notice::메일 Secrets 미설정. 알림은 GitHub 이슈 채널로만 나간다."
           fi
 
       - name: Run watcher
         id: watch
         env:
           SEED: ${{ inputs.seed }}
+          # 이슈 채널은 이 둘이 다 있을 때만 켜진다(notify_github.py)
+          ADVISORY_ISSUE_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
           if [ "${SEED}" = "true" ]; then
             echo "::warning::seed 모드. 이번 회차 권고문은 알림 없이 적재만 한다."
-            python watcher.py --require-mail --seed
+            python watcher.py --require-notify --seed
           else
-            python watcher.py --require-mail
+            python watcher.py --require-notify
           fi
           code=$?
           set -e
@@ -119,7 +123,7 @@ jobs:
           path: data
           key: advisory-db-${{ github.run_id }}
 
-      # exit 3(소스 오류), 4(발송 실패), 5(메일 미설정)면 job 실패 -> GitHub 기본 알림.
+      # exit 3(소스 오류), 4(채널 발송 실패), 5(켜진 채널 없음)면 job 실패 -> GitHub 기본 알림.
       #
       # 미설정을 성공으로 넘기던 때가 이 저장소를 10일간 조용히 죽여 뒀다. 매일 초록불이
       # 켜지는 동안 권고문 18건이 지나갔다. 무인 실행에서 콘솔 출력은 알림이 아니다.
@@ -130,7 +134,7 @@ jobs:
           case "${code}" in
             0) echo "정상: 신규 없음 또는 처리, 발송 완료" ;;
             3) echo "::error::소스 오류(exit 3) — fetch/파싱 실패 또는 entry_id 전건 스킵"; exit 1 ;;
-            4) echo "::error::보낼 권고문이 있으나 발송 실패(exit 4). 미발송 큐에 남아 다음 회차에 재시도"; exit 1 ;;
-            5) echo "::error::메일 미설정(exit 5). Secrets 3종을 등록하라. 권고문은 유실되지 않고 큐에 쌓인다"; exit 1 ;;
+            4) echo "::error::켜진 알림 채널 중 실패가 있다(exit 4). 어느 채널도 못 받은 건은 큐에 남아 다음 회차에 재시도"; exit 1 ;;
+            5) echo "::error::켜진 알림 채널이 없다(exit 5). 이슈 권한이나 메일 Secrets 를 확인하라. 권고문은 큐에 쌓인다"; exit 1 ;;
             *) echo "::error::예상외 종료(exit ${code})"; exit 1 ;;
           esac

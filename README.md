@@ -12,8 +12,13 @@ flowchart LR
 ```
 
 - **새 항목만 알림**: `UNIQUE(source, entry_id)` 로 이미 수집한 항목은 건너뜀
-- **CVE 번호 추출**: 제목과 본문에서 `CVE-YYYY-NNNN` 형식을 찾아 함께 저장
+- **CVE 번호 추출**: 제목과 본문에서 `CVE-YYYY-NNNN` 형식을 찾아 대문자로 함께 저장. 앞뒤가 숫자나 글자로 이어지면(`CVE-2026-12345678` 의 앞 7자리 등) 잘라 읽지 않음
 - **소스별로 따로 처리**: 한 소스에서 오류가 나도 `scan_log` 에 기록하고 나머지 소스는 계속 처리
+- **빈 피드는 오류**: RSS 항목이 0건이거나 KEV 항목의 `dateAdded` 를 하나도 읽지 못하면 소스 오류(종료 코드 3). 피드가 깨져도 "새 글 없음"으로 지나가지 않게 하기 위함
+- **KEV 등재 표시**: KISA, Fortinet 권고문의 CVE 가 KEV 목록 전체(2026-12-23 기준 1,863건)에 있으면 `KEV 등재` 표시. 이슈 제목과 메일 제목에 건수
+  - 새로 받은 목록이 지난 목록의 90% 보다 작으면 잘린 응답으로 보고 지난 목록을 유지
+- **관심 키워드 표시**: `ADVISORY_KEYWORDS` 에 적은 제품명이나 CVE 가 제목에 있으면 `관심` 표시. 알림에서 빼지 않고 표시만 함
+- **캐시를 잃어도 중복 알림 방지**: 이슈 본문에 올린 권고문 ID 를 HTML 주석으로 남기고, DB 가 비어 있으면 그 기록과 대조
 - **보내지 못한 알림은 큐에 남김**: 다음 실행에서 다시 보냄
 - **알림 채널 2개**: GitHub 이슈, Gmail SMTP. Actions 에서는 Secrets 없이 기본 토큰으로 이슈를 올림
 - **무인 실행 점검**: `--require-notify` 를 주면 켜진 채널이 없을 때 오류로 끝남
@@ -47,6 +52,26 @@ python -m unittest discover -s tests -v
 - GitHub 이슈: `ADVISORY_ISSUE_REPO=owner/repo` 와 `GITHUB_TOKEN` 을 **둘 다** 설정해야 켜짐
   - 토큰만으로 켜지 않는 이유: 토큰이 있는 셸에서 손으로 실행했을 때 다른 저장소에 이슈가 생기는 것을 막기 위해
   - 본문이 65,536자를 넘으면 여러 이슈로 나눠 올리고, 올라간 묶음부터 큐에서 뺌
+- 관심 키워드: `ADVISORY_KEYWORDS=FortiOS,FortiGate,Ivanti` (쉼표 구분, 대소문자 무시, 최대 50개, 하나에 50자까지)
+  - Actions 에서는 저장소 Settings > Variables 의 `ADVISORY_KEYWORDS` 를 읽음. 없으면 표시 없이 동작
+- 기록 대조 작성자: `ADVISORY_ISSUE_AUTHOR` (기본 `github-actions[bot]`). 손으로 돌려 본인 계정으로 이슈를 올렸다면 그 계정 이름
+
+### 캐시 밖 기록 (이슈 표식)
+
+DB 는 Actions 캐시에만 있다. 캐시가 지워지면 피드에 아직 보이는 권고문이 다시 알림으로 나간다. 이를 막으려고 이슈 본문 끝에 올린 권고문의 ID 를 남긴다. 화면에는 보이지 않는다.
+
+```
+<!-- advisory-watcher:ids KISA/71234 FORTINET/FG-IR-26-001 KEV/CVE-2026-1234 -->
+```
+
+- DB 가 비어 있고 `--seed` 가 아니면 최근 120일 안에 갱신된 이슈를 최대 1,000건 읽어 `recovered_ids` 에 저장
+- 매 실행에서 `recovered_ids` 에 있는 미발송 권고문을 이미 알린 것으로 표시. 상태를 잃은 회차에 실패한 소스가 다음 회차에 돌아와도 다시 보내지 않기 위함
+- `--no-mail` 이어도 기록은 읽음. 보내지 않고 표시만 바로잡으며, 건너뛰면 다음 회차는 DB 가 비어 있지 않아 대조할 기회가 없음
+- 정해진 작성자(`ADVISORY_ISSUE_AUTHOR`)가 올린 이슈만 읽음(API 의 `creator` 로 거르고 응답에서 한 번 더 확인). 공개 저장소는 누구나 이슈를 열 수 있으므로, 남이 표식을 넣어 특정 권고문의 알림을 막지 못하게 하기 위함. 풀 리퀘스트는 제외
+  - 봇 이슈 본문은 저장소 쓰기 권한이 있는 사람만 고칠 수 있음. 그 권한까지 믿는 구조
+- ID 에 `-->` 처럼 주석을 닫을 수 있는 문자가 있으면 기록하지 않음. 그 권고문은 캐시를 잃으면 다시 나감
+- 이슈를 읽지 못하면(채널 꺼짐, API 오류) 전부 알림. 중복은 되돌릴 수 있지만 누락은 되돌릴 수 없어서
+- 이 기능 이전에 올라간 이슈(#1 ~ #13)에는 기록이 없음
 
 채널 결과에 따른 처리:
 
@@ -70,7 +95,7 @@ python -m unittest discover -s tests -v
 | 코드 | 의미 |
 |---|---|
 | 0 | 정상 (새 항목 없음, 또는 처리와 발송 완료) |
-| 3 | 소스 오류: 가져오기나 파싱 실패, 또는 한 소스의 **모든 항목에서 `entry_id` 추출 실패**(링크 형식 변경 등). 다른 소스는 정상 처리했을 수 있음 |
+| 3 | 소스 오류: 가져오기나 파싱 실패, RSS 항목 0건, 또는 한 소스의 **모든 항목에서 `entry_id` 추출 실패**(링크 형식 변경 등). 다른 소스는 정상 처리했을 수 있음 |
 | 4 | 켜진 채널 중 발송 실패가 있음. 어느 채널로도 못 보낸 권고문은 큐에 남아 다음 실행에서 다시 보냄 |
 | 5 | 보낼 권고문이 있는데 켜진 채널이 없음. `--require-notify` 일 때만 반환. 손으로 실행하면 콘솔에서 보이므로 0 |
 
@@ -94,7 +119,9 @@ schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
 
 - `.github/workflows/watch.yml` 이 매일 00:47 UTC(09:47 KST)에 실행
   - 정각을 피한 이유: 공식 문서에 "High load times include the start of every hour", "some queued jobs may be dropped" 라고 적혀 있다. 정각에는 늦어지거나 그날 실행이 빠질 수 있다
-- 수집 DB 는 Actions 캐시에 저장
+- 수집 DB 는 Actions 캐시에 저장. 캐시를 잃으면 이슈 표식으로 이미 알린 것을 되찾음
+- 액션은 태그가 아니라 커밋 SHA 로 고정. `checkout` 은 `persist-credentials: false` 로 토큰을 `.git/config` 에 남기지 않음. 작업 시간 상한 15분
+- `.github/workflows/test.yml` 이 push(master)와 풀 리퀘스트에서 Python 3.10, 3.12 로 테스트 실행
 - 새 권고문은 이 저장소의 이슈로 올라감(`issues: write`). 저장소를 Watch 하면 Gmail 설정 없이도 GitHub 알림 메일로 받음
 - 2026-11-12 ~ 12-07 예약 실행 25회가 모두 실패했다(12-03 은 실행 기록 없음). 메일로만 알리던 때라 Secrets 가 없어 종료 코드 5로 끝났고, 권고문은 큐에 남아 있었다. 이 일로 GitHub 이슈 채널을 넣었고, 12-08 첫 실행에서 밀린 105건이 이슈 #1 로 올라갔다
 
@@ -118,7 +145,9 @@ schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
 >
 > 지금은 `--seed` 를 줄 때만 seed 모드로 처리한다. 일반 실행에서 DB 가 비어 있으면 수집분을 모두 미발송으로 두고 경고를 찍는다. 한 번에 보내는 양은 `MAX_PENDING`(200건)이 제한한다.
 >
-> 남은 일: DB 를 캐시 밖(저장소 커밋 등)에 두는 것. 지금은 캐시가 지워지면 피드에 아직 보이는 항목은 다시 알림으로 나간다(중복될 수 있음). 피드에서 이미 빠진 미발송 항목(RSS 노출 범위 밖, KEV 14일 밖)은 되살리지 못한다.
+> 2026-12-23 부터 캐시가 지워지면 이슈 표식과 대조해 이미 알린 권고문을 다시 보내지 않는다(위 캐시 밖 기록 참고).
+>
+> 남은 일: 피드에서 이미 빠진 미발송 항목(RSS 노출 범위 밖, KEV 14일 밖)은 여전히 되살리지 못한다. 미발송 큐는 DB 에만 있기 때문이다.
 
 > **3. 워크플로 상태가 `active` 여도 예약 실행이 빠질 수 있다**
 >
@@ -137,7 +166,7 @@ schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
 ```
 watcher.py        # 가져오기, 파싱, 적재, 알림 순서 제어 + CLI
 notify.py         # Gmail SMTP (STARTTLS 587), plain + HTML
-notify_github.py  # GitHub 이슈 채널, 마크다운 이스케이프, Job Summary 표
+notify_github.py  # GitHub 이슈 채널, 마크다운 이스케이프, Job Summary 표, 이슈 표식 기록과 대조
 data/             # advisories.db (자동 생성, 커밋 제외)
 .env.example      # 메일 설정 템플릿
 ```
@@ -146,10 +175,12 @@ data/             # advisories.db (자동 생성, 커밋 제외)
 |---|---|
 | `advisories` | 권고문 (source, entry_id UNIQUE, title, url, published, cves, notified) |
 | `scan_log` | 실행 기록 (소스별 fetched, new, **skipped**, error). `skipped` 는 고유 ID 를 추출하지 못한 항목 수이고, 0보다 크면 추출 규칙을 점검한다 |
+| `kev_catalog` | 마지막으로 받은 KEV 목록 전체의 CVE. KEV 를 못 받은 회차에는 지난 목록을 그대로 씀 |
+| `recovered_ids` | 상태를 잃었을 때 이슈 표식에서 되찾은 (source, entry_id) |
 
 ## 소스 추가
 
-`watcher.py` 의 `SOURCES` 에 항목을 추가하고, 피드 주소와 항목에서 고유 ID 를 추출하는 규칙을 지정한다. RSS 가 아니면 `parse` 에 파싱 함수를 준다(KEV 가 그 예).
+`watcher.py` 의 `SOURCES` 에 항목을 추가하고, 피드 주소와 항목에서 고유 ID 를 추출하는 규칙을 지정한다. RSS 가 아니면 `parse` 에 `(raw, catalog)` 를 받는 파싱 함수를 준다(KEV 가 그 예). `catalog` 는 KEV 목록을 모으는 set 이라 다른 소스는 무시하면 된다.
 
 ```python
 "NEWSRC": {

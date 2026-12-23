@@ -48,7 +48,8 @@ on:
 
 permissions:
   contents: read           # DB는 캐시에 두므로 repo 쓰기 불필요
-  issues: write            # 알림 채널: 이 저장소에 이슈를 올린다(메일 Secrets 불필요)
+  issues: write            # 알림 채널: 이 저장소에 이슈를 올린다(메일 Secrets 불필요).
+                           # 캐시를 잃었을 때 지난 이슈의 기록을 읽는 데도 쓴다
 
 # 동시 실행 방지 — 겹치면 SQLite 락/캐시 경합
 concurrency:
@@ -58,17 +59,22 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
+    # 피드 3곳 x 재시도 3회 x 20초 + 백오프라도 몇 분이면 끝난다. 걸린 채 6시간을 쓰지 않게
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      # 액션은 태그가 아니라 커밋 SHA 로 고정한다. 태그는 옮겨질 수 있다(공급망 변조 대비).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false   # 토큰을 .git/config 에 남기지 않는다. push 할 일이 없다
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'   # 의존성 0(stdlib) — pip install 없음
 
       # advisories.db를 실행 간 유지 — 없으면 매번 seed 모드라 "신규만 알림"이 성립 안 함.
       # 캐시는 불변이라 run_id로 매번 새로 저장하고 restore-keys 접두사로 최신본을 복원.
       - name: Restore advisories DB
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: data
           key: advisory-db-${{ github.run_id }}
@@ -102,6 +108,8 @@ jobs:
           # 이슈 채널은 이 둘이 다 있을 때만 켜진다(notify_github.py)
           ADVISORY_ISSUE_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
+          # 관심 키워드(쉼표 구분). 저장소 Variables 에 두면 해당 권고문에 표시가 붙는다. 없으면 표시 없음
+          ADVISORY_KEYWORDS: ${{ vars.ADVISORY_KEYWORDS }}
         run: |
           set +e
           if [ "${SEED}" = "true" ]; then
@@ -118,7 +126,7 @@ jobs:
       # 종료코드와 무관하게 DB 상태를 저장(신규 적재분 유실 방지)
       - name: Save advisories DB
         if: always()
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: data
           key: advisory-db-${{ github.run_id }}
@@ -129,8 +137,10 @@ jobs:
       # 켜지는 동안 권고문 18건이 지나갔다. 무인 실행에서 콘솔 출력은 알림이 아니다.
       - name: Fail on watcher error
         if: always()
+        env:
+          CODE: ${{ steps.watch.outputs.code }}
         run: |
-          code="${{ steps.watch.outputs.code }}"
+          code="${CODE}"
           case "${code}" in
             0) echo "정상: 신규 없음 또는 처리, 발송 완료" ;;
             3) echo "::error::소스 오류(exit 3) — fetch/파싱 실패 또는 entry_id 전건 스킵"; exit 1 ;;

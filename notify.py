@@ -76,8 +76,8 @@ def _build(rows, user: str, to: str) -> EmailMessage:
         cve = f" [{r['cves']}]" if r["cves"] else ""
         tags = _field(r, "tags") or []
         mark = "".join(f"[{t}] " for t in tags)
-        plain_lines.append(f"- ({r['source']}) {mark}{r['title']}{cve}\n  {r['url']}")
         href = _href(r["url"])
+        plain_lines.append(f"- ({r['source']}) {mark}{r['title']}{cve}\n  {href or '(링크 없음)'}")
         title = html.escape(r["title"])
         # 피드 링크는 바깥 값이다. javascript: 같은 주소는 링크로 걸지 않는다
         link = f"<a href='{html.escape(href, quote=True)}'>{title}</a>" if href else title

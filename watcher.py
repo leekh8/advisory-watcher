@@ -39,7 +39,9 @@ HTTP_BACKOFF = 5  # 초 — 선형 백오프 (5s, 10s)
 # 실측 2026-12-08: KISA 4,442 바이트, Fortinet 50,791 바이트. 100배 여유를 둔다.
 MAX_FEED_BYTES = 5 * 1024 * 1024
 
-CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.ASCII)  # 전각 숫자로 중복 제거를 피하지 않게
+# 전각 숫자로 중복 제거를 피하지 않게 ASCII. 앞뒤 경계를 둬서 8자리 번호를 7자리로 잘라 읽지 않는다
+# (잘린 번호가 KEV 목록에 있으면 다른 취약점에 KEV 등재 표시가 붙는다. codex 검토 12-23)
+CVE_RE = re.compile(r"(?<![A-Za-z0-9])CVE-\d{4}-\d{4,7}(?!\d)", re.ASCII | re.IGNORECASE)
 FG_IR_RE = re.compile(r"FG-IR-\d{2}-\d+")
 
 
@@ -207,6 +209,7 @@ def parse_kev(raw, today: datetime.date | None = None,
     until = today + datetime.timedelta(days=1)  # 미국 시각 기준 날짜가 하루 앞설 수 있다
     entries = []
     seen: set[str] = set()
+    dated = 0
     for v in vulns:
         if not isinstance(v, dict):
             continue
@@ -217,6 +220,7 @@ def parse_kev(raw, today: datetime.date | None = None,
             added = datetime.date.fromisoformat(str(v.get("dateAdded", "")))
         except ValueError:
             continue
+        dated += 1
         if not since <= added <= until:
             continue
         cve = _clean(v.get("cveID", "")).strip()
@@ -231,6 +235,11 @@ def parse_kev(raw, today: datetime.date | None = None,
             "pubDate": added.isoformat(),
             "description": f"{cve if valid else ''} 조치 기한 {_clean(v.get('dueDate', ''))}",
         })
+    # 배열은 있는데 날짜를 하나도 못 읽으면 형식이 바뀐 것이다. 14일 안에 추가분이 없는
+    # 것과 구분이 안 되므로 조용히 0건으로 넘기지 않는다(codex 검토 12-23).
+    # cveID 를 전부 못 읽는 경우는 scan 의 "entry_id 추출 전건 실패"가 잡는다.
+    if not dated:
+        raise ValueError("KEV 항목에서 dateAdded 를 하나도 읽지 못했다 (형식 변경?)")
     if catalog is not None:
         catalog.update(seen)
     return entries
@@ -244,7 +253,7 @@ def _clean(value) -> str:
 
 def extract_cves(entry: dict) -> str:
     found = CVE_RE.findall(entry["title"] + " " + entry["description"])
-    return ",".join(sorted(set(found)))
+    return ",".join(sorted({c.upper() for c in found}))
 
 
 # ---------------------------------------------------------------- DB
@@ -281,6 +290,13 @@ def get_conn(db_path: Path = DB_PATH) -> sqlite3.Connection:
     -- KEV 를 못 받은 회차에는 지난 목록을 그대로 쓴다.
     CREATE TABLE IF NOT EXISTS kev_catalog (
         cve TEXT PRIMARY KEY
+    );
+    -- 상태를 잃었을 때 이슈 표식에서 되찾은 ID. 그 회차에 실패한 소스가 다음 회차에
+    -- 돌아와도 대조할 수 있게 남겨 둔다.
+    CREATE TABLE IF NOT EXISTS recovered_ids (
+        source   TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        PRIMARY KEY (source, entry_id)
     );
     """)
     # 기존 DB 마이그레이션: scan_log.skipped 컬럼 없으면 추가
@@ -344,10 +360,7 @@ def scan(conn: sqlite3.Connection):
         status = f"error={error}" if error else "ok"
         print(f"[scan] {key}: fetched={fetched} new={new} skipped={skipped} {status}")
     if catalog:
-        # 받은 회차에만 통째로 바꾼다. 실패한 회차에 지우면 표시가 사라진다.
-        conn.execute("DELETE FROM kev_catalog")
-        conn.executemany("INSERT OR IGNORE INTO kev_catalog (cve) VALUES (?)",
-                         [(c,) for c in sorted(catalog)])
+        _replace_kev_catalog(conn, catalog)
     conn.commit()
     if not new_ids:
         return [], errors
@@ -355,6 +368,21 @@ def scan(conn: sqlite3.Connection):
     rows = conn.execute(
         f"SELECT * FROM advisories WHERE id IN ({marks}) ORDER BY source, id", new_ids).fetchall()
     return rows, errors
+
+
+# KEV 목록은 거의 늘기만 한다. 새로 받은 목록이 지난 목록의 이 비율보다 작으면 잘린 응답으로 보고 바꾸지 않는다.
+KEV_SHRINK_RATIO = 0.9
+
+
+def _replace_kev_catalog(conn: sqlite3.Connection, catalog: set[str]) -> None:
+    """받은 회차에만 통째로 바꾼다. 실패한 회차에 지우면 표시가 사라진다."""
+    old = conn.execute("SELECT COUNT(*) FROM kev_catalog").fetchone()[0]
+    if len(catalog) < old * KEV_SHRINK_RATIO:
+        print(f"[warn] KEV 목록이 {old}건에서 {len(catalog)}건으로 줄었다. 지난 목록을 유지한다.")
+        return
+    conn.execute("DELETE FROM kev_catalog")
+    conn.executemany("INSERT OR IGNORE INTO kev_catalog (cve) VALUES (?)",
+                     [(c,) for c in sorted(catalog)])
 
 
 def mark_notified(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> None:
@@ -387,14 +415,23 @@ def pending_count(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM advisories WHERE notified=0").fetchone()[0]
 
 
-def mark_recovered(conn: sqlite3.Connection, keys: set[tuple[str, str]]) -> int:
-    """이슈 기록에서 되찾은 (source, entry_id) 를 이미 알린 것으로 표시한다. 바뀐 행 수를 돌려준다."""
-    before = conn.total_changes
-    conn.executemany(
-        "UPDATE advisories SET notified=1 WHERE notified=0 AND source=? AND entry_id=?",
-        sorted(keys))
+def save_recovered(conn: sqlite3.Connection, keys: set[tuple[str, str]]) -> None:
+    conn.executemany("INSERT OR IGNORE INTO recovered_ids (source, entry_id) VALUES (?,?)",
+                     sorted(keys))
     conn.commit()
-    return conn.total_changes - before
+
+
+def mark_recovered(conn: sqlite3.Connection) -> int:
+    """recovered_ids 에 있는 미발송 행을 이미 알린 것으로 표시한다. 바뀐 행 수를 돌려준다.
+
+    매 회차 부른다. 상태를 잃은 회차에 한 소스가 실패했다가 다음 회차에 돌아와도
+    그 소스의 지난 권고문이 다시 나가지 않게 하기 위해서다(codex 검토 12-23)."""
+    cur = conn.execute(
+        "UPDATE advisories SET notified=1 WHERE notified=0 AND EXISTS ("
+        " SELECT 1 FROM recovered_ids r"
+        " WHERE r.source = advisories.source AND r.entry_id = advisories.entry_id)")
+    conn.commit()
+    return cur.rowcount
 
 
 # ---------------------------------------------------------------- 표시
@@ -478,20 +515,22 @@ def write_step_summary(rows, head: str) -> None:
         print(f"[warn] Job Summary 쓰기 실패: {e}")
 
 
-def _recover_from_issues(conn: sqlite3.Connection, new_rows):
-    """상태를 잃었을 때(빈 DB) 이미 이슈로 올린 권고문을 되찾아 다시 알리지 않게 한다.
+def _recover_from_issues(conn: sqlite3.Connection) -> None:
+    """상태를 잃었을 때(빈 DB) 이미 이슈로 올린 권고문의 ID 를 되찾아 recovered_ids 에 둔다.
 
     DB 는 Actions 캐시에만 있어서 캐시가 지워지면 같은 권고문이 또 나간다. 이슈 본문에
     남긴 표식(notify_github.LEDGER_PREFIX)이 캐시 밖의 기록 역할을 한다. 읽지 못하면
-    지금까지처럼 전부 알린다. 중복은 되돌릴 수 있지만 누락은 되돌릴 수 없다."""
+    지금까지처럼 전부 알린다. 중복은 되돌릴 수 있지만 누락은 되돌릴 수 없다.
+
+    --no-mail 이어도 읽는다. 표시만 바로잡을 뿐 보내지 않고, 여기서 건너뛰면 다음 회차는
+    DB 가 비어 있지 않아 대조할 기회가 없다."""
     from notify_github import recover_ledger
     keys = recover_ledger()
     if keys is None:
         print("[warn] 이슈 기록을 읽지 못했다 (채널 꺼짐 또는 오류). 수집분을 그대로 알린다.")
-        return new_rows
-    n = mark_recovered(conn, keys)
-    print(f"[recover] 이슈 기록 {len(keys)}건과 대조, 이미 알린 {n}건을 큐에서 뺐다.")
-    return [r for r in new_rows if (r["source"], r["entry_id"]) not in keys]
+        return
+    save_recovered(conn, keys)
+    print(f"[recover] 이슈 기록에서 {len(keys)}건을 되찾았다.")
 
 
 # 종료 코드 (모니터링/스케줄러가 $? 로 이상 감지)
@@ -557,7 +596,10 @@ def main() -> int:
         if empty:
             print(f"[warn] DB가 비어 있었다. 수집한 {len(new_rows)}건을 미발송으로 두고 이슈 기록과 대조한다.")
             print("[warn] 진짜 첫 실행이면 --seed 로 다시 돌려 알림 없이 적재한다.")
-            new_rows = _recover_from_issues(conn, new_rows)
+            _recover_from_issues(conn)
+        if mark_recovered(conn):
+            sent = {r["id"] for r in conn.execute("SELECT id FROM advisories WHERE notified=1")}
+            new_rows = [r for r in new_rows if r["id"] not in sent]
 
         rows = annotate(conn, pending(conn))
         total_pending = pending_count(conn)

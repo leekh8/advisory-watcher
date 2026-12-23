@@ -146,7 +146,8 @@ def ledger_token(r) -> str | None:
     if not source or not entry_id:
         return None
     token = f"{source}/{entry_id}"
-    if len(token) > LEDGER_TOKEN_MAX or not LEDGER_TOKEN_RE.match(token):
+    # match 가 아니라 fullmatch. $ 는 끝의 줄바꿈 앞에서도 맞는다(codex 검토 12-23)
+    if len(token) > LEDGER_TOKEN_MAX or not LEDGER_TOKEN_RE.fullmatch(token):
         return None
     return token
 
@@ -194,7 +195,7 @@ def parse_ledger(body: str) -> set[tuple[str, str]]:
     for m in LEDGER_RE.finditer(body):
         for token in m.group(1).split():
             if len(token) <= LEDGER_TOKEN_MAX:
-                t = LEDGER_TOKEN_RE.match(token)
+                t = LEDGER_TOKEN_RE.fullmatch(token)
                 if t:
                     keys.add((t.group(1), t.group(2)))
     return keys
@@ -233,7 +234,10 @@ def recover_ledger(now: datetime.datetime | None = None) -> set[tuple[str, str]]
     keys: set[tuple[str, str]] = set()
     try:
         for page in range(1, RECOVER_MAX_PAGES + 1):
+            # creator 로 서버에서 먼저 거른다. 남이 연 이슈가 읽을 범위를 채우지 않게.
+            # 거른 결과를 믿지 않고 아래에서 작성자를 다시 본다
             q = urllib.parse.urlencode({"state": "all", "since": since, "per_page": 100,
+                                        "creator": author,
                                         "page": page, "sort": "created", "direction": "desc"})
             items = _get_json(f"{API}/repos/{repo}/issues?{q}", token)
             if not isinstance(items, list):

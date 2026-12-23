@@ -84,7 +84,15 @@ class ParseKevTest(unittest.TestCase):
             conn.close()
 
     def test_날짜가_이상한_항목은_건너뛴다(self):
-        self.assertEqual(watcher.parse_kev(kev(item(added="soon")), today=TODAY), [])
+        out = watcher.parse_kev(kev(item(added="soon"), item(cve="CVE-2026-2002")), today=TODAY)
+        self.assertEqual([e["cve"] for e in out], ["CVE-2026-2002"])
+
+    def test_날짜를_하나도_못_읽으면_오류(self):
+        # 0건으로 넘기면 "14일 안에 추가분 없음"과 구분되지 않는다
+        with self.assertRaises(ValueError):
+            watcher.parse_kev(kev(item(added="soon")), today=TODAY)
+        with self.assertRaises(ValueError):
+            watcher.parse_kev(b'{"vulnerabilities": [{}]}', today=TODAY)
 
 
 class KevScanTest(unittest.TestCase):

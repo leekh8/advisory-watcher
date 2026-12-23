@@ -12,6 +12,7 @@ import io
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -161,8 +162,13 @@ class SeedGateTest(unittest.TestCase):
         self._scan = watcher.scan
         self._get_conn = watcher.get_conn
         watcher.get_conn = lambda *a, **k: self._get_conn(self.db)
+        # 빈 DB 면 이슈 기록을 읽는다. 셸에 토큰이 있어도 네트워크로 나가지 않게 막는다
+        import notify_github
+        self._recover = mock.patch.object(notify_github, "recover_ledger", return_value=None)
+        self._recover.start()
 
     def tearDown(self):
+        self._recover.stop()
         sys.argv = self._argv
         watcher.scan = self._scan
         watcher.get_conn = self._get_conn

@@ -84,6 +84,19 @@ class KevCatalogTest(unittest.TestCase):
             watcher.parse_kev(b'{"x": 1}', today=TODAY, catalog=cat)
         self.assertEqual(cat, set())
 
+    def test_목록이_크게_줄면_잘린_응답으로_보고_유지한다(self):
+        with tempfile.TemporaryDirectory() as d, quiet() as out:
+            conn = watcher.get_conn(Path(d) / "t.db")
+            full = {f"CVE-2020-{i:04d}" for i in range(1000, 1100)}
+            watcher._replace_kev_catalog(conn, full)
+            watcher._replace_kev_catalog(conn, {"CVE-2020-1000"})
+            kept = conn.execute("SELECT COUNT(*) FROM kev_catalog").fetchone()[0]
+            watcher._replace_kev_catalog(conn, full | {"CVE-2026-0001"})
+            grown = conn.execute("SELECT COUNT(*) FROM kev_catalog").fetchone()[0]
+            conn.close()
+        self.assertEqual((kept, grown), (100, 101))
+        self.assertIn("지난 목록을 유지", out.getvalue())
+
     def test_scan_이_목록을_저장하고_실패한_회차에는_지우지_않는다(self):
         only = {"KEV": watcher.SOURCES["KEV"]}
         payload = kev(kev_item("CVE-2021-0001", "2021-01-01"))
@@ -97,6 +110,13 @@ class KevCatalogTest(unittest.TestCase):
             conn.close()
         self.assertEqual(len(errors), 1)
         self.assertEqual(cves, ["CVE-2021-0001"])
+
+
+class CveExtractTest(unittest.TestCase):
+
+    def test_긴_번호를_잘라_읽지_않고_소문자도_읽는다(self):
+        e = {"title": "CVE-2026-12345678 and cve-2026-1234", "description": "xCVE-2026-9999"}
+        self.assertEqual(watcher.extract_cves(e), "CVE-2026-1234")
 
 
 class AnnotateTest(unittest.TestCase):
@@ -145,7 +165,7 @@ class LedgerTest(unittest.TestCase):
     def test_토큰은_주석을_닫을_수_있는_값을_거절(self):
         self.assertEqual(gh.ledger_token(row(source="FORTINET", entry_id="FG-IR-26-001")),
                          "FORTINET/FG-IR-26-001")
-        for bad in ("a--b", "x-->", "a b", "a>b", "-a", "", "가"):
+        for bad in ("a--b", "x-->", "a b", "a>b", "-a", "", "가", "123\n"):
             self.assertIsNone(gh.ledger_token(row(entry_id=bad)), bad)
         self.assertIsNone(gh.ledger_token({"source": "KISA"}))
 
@@ -205,6 +225,7 @@ class RecoverLedgerTest(unittest.TestCase):
         self.assertEqual(got, {("KISA", "1")})
         self.assertEqual(len(calls), 1)
         self.assertIn("state=all", calls[0])
+        self.assertIn("creator=github-actions%5Bbot%5D", calls[0])
         self.assertIn("since=2026-08-25", calls[0])
 
     def test_작성자를_바꿀_수_있다(self):
@@ -243,14 +264,19 @@ class MainRecoveryTest(unittest.TestCase):
         self.db = Path(self.tmp.name) / "t.db"
         self._argv = sys.argv
 
+        self.feed = [("KISA", "1"), ("KISA", "2")]
+
         def fake_scan(conn):
             ids = []
-            for eid in ("1", "2"):
-                ids.append(conn.execute(
-                    "INSERT INTO advisories (source, entry_id, title, url) VALUES ('KISA',?,?,?)",
-                    (eid, f"t{eid}", f"https://example.com/{eid}")).lastrowid)
+            for src, eid in self.feed:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO advisories (source, entry_id, title, url) VALUES (?,?,?,?)",
+                    (src, eid, f"t{eid}", f"https://example.com/{eid}"))
+                if cur.rowcount:
+                    ids.append(cur.lastrowid)
             conn.commit()
-            return conn.execute("SELECT * FROM advisories ORDER BY id").fetchall(), []
+            marks = ",".join("?" * len(ids)) or "NULL"
+            return conn.execute(f"SELECT * FROM advisories WHERE id IN ({marks})", ids).fetchall(), []
         real_get_conn = watcher.get_conn
         self.patches = [
             mock.patch.object(watcher, "scan", fake_scan),
@@ -271,6 +297,8 @@ class MainRecoveryTest(unittest.TestCase):
 
         def fake_issue(rows, on_delivered=None):
             sent.extend(r["entry_id"] for r in rows)
+            if on_delivered:
+                on_delivered(rows)
             return True
         sys.argv = ["watcher.py", "--require-notify"]
         with mock.patch.object(gh, "recover_ledger", return_value=recovered), \
@@ -280,11 +308,28 @@ class MainRecoveryTest(unittest.TestCase):
             code = watcher.main()
         return code, sent, out.getvalue()
 
+    def _pending(self):
+        conn = watcher.get_conn(self.db)
+        try:
+            return watcher.pending_count(conn)
+        finally:
+            conn.close()
+
     def test_이슈_기록에_있는_건은_빼고_보낸다(self):
         code, sent, out = self._run({("KISA", "1"), ("FORTINET", "FG-IR-26-001")})
         self.assertEqual(code, watcher.EXIT_OK)
         self.assertEqual(sent, ["2"])
         self.assertIn("이월 0", out)
+        self.assertEqual(self._pending(), 0)
+
+    def test_그_회차에_실패한_소스가_돌아와도_다시_보내지_않는다(self):
+        # 1회차: KISA 만 받았다. 2회차: Fortinet 이 돌아왔다. DB 는 이미 비어 있지 않다
+        self._run({("FORTINET", "FG-IR-26-001")})
+        self.feed = [("KISA", "1"), ("KISA", "2"), ("FORTINET", "FG-IR-26-001"),
+                     ("FORTINET", "FG-IR-26-002")]
+        code, sent, _ = self._run(None)
+        self.assertEqual(code, watcher.EXIT_OK)
+        self.assertEqual(sent, ["FG-IR-26-002"])
 
     def test_기록을_못_읽으면_전부_보낸다(self):
         code, sent, _ = self._run(None)
@@ -298,6 +343,7 @@ class MailSafetyTest(unittest.TestCase):
         msg = notify._build([row(url="javascript:alert(1)", title="x")], "a@example.com", "b@example.com")
         html_part = msg.get_body(("html",)).get_content()
         self.assertNotIn("href='javascript", html_part)
+        self.assertNotIn("javascript:", msg.get_body(("plain",)).get_content())
         ok = notify._build([row()], "a@example.com", "b@example.com").get_body(("html",)).get_content()
         self.assertIn("href='https://example.com/a'", ok)
 

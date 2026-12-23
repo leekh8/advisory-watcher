@@ -96,7 +96,7 @@ schtasks /Create /TN advisory-watcher /SC DAILY /ST 09:00 `
   - 정각을 피한 이유: 공식 문서에 "High load times include the start of every hour", "some queued jobs may be dropped" 라고 적혀 있다. 정각에는 늦어지거나 그날 실행이 빠질 수 있다
 - 수집 DB 는 Actions 캐시에 저장
 - 새 권고문은 이 저장소의 이슈로 올라감(`issues: write`). 저장소를 Watch 하면 Gmail 설정 없이도 GitHub 알림 메일로 받음
-- 2026-11-22 ~ 12-07 예약 실행이 매일 실패했다. 메일로만 알리던 때라 Secrets 가 없어 종료 코드 5로 끝났고, 권고문은 큐에 남아 있었다. 이 일로 GitHub 이슈 채널을 넣었고, 12-08 첫 실행에서 밀린 105건이 이슈 #1 로 올라갔다
+- 2026-11-12 ~ 12-07 예약 실행 25회가 모두 실패했다(12-03 은 실행 기록 없음). 메일로만 알리던 때라 Secrets 가 없어 종료 코드 5로 끝났고, 권고문은 큐에 남아 있었다. 이 일로 GitHub 이슈 채널을 넣었고, 12-08 첫 실행에서 밀린 105건이 이슈 #1 로 올라갔다
 
 ### 운영하며 겪은 문제 3가지
 

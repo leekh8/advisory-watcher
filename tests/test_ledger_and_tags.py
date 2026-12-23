@@ -115,8 +115,9 @@ class KevCatalogTest(unittest.TestCase):
 class CveExtractTest(unittest.TestCase):
 
     def test_긴_번호를_잘라_읽지_않고_소문자도_읽는다(self):
-        e = {"title": "CVE-2026-12345678 and cve-2026-1234", "description": "xCVE-2026-9999"}
-        self.assertEqual(watcher.extract_cves(e), "CVE-2026-1234")
+        e = {"title": "CVE-2026-12345678 and cve-2026-1234, cve-2026-5555abc",
+             "description": "xCVE-2026-9999 CVE-2026-7777와"}
+        self.assertEqual(watcher.extract_cves(e), "CVE-2026-1234,CVE-2026-7777")
 
 
 class AnnotateTest(unittest.TestCase):

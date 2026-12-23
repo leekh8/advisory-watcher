@@ -41,7 +41,7 @@ MAX_FEED_BYTES = 5 * 1024 * 1024
 
 # 전각 숫자로 중복 제거를 피하지 않게 ASCII. 앞뒤 경계를 둬서 8자리 번호를 7자리로 잘라 읽지 않는다
 # (잘린 번호가 KEV 목록에 있으면 다른 취약점에 KEV 등재 표시가 붙는다. codex 검토 12-23)
-CVE_RE = re.compile(r"(?<![A-Za-z0-9])CVE-\d{4}-\d{4,7}(?!\d)", re.ASCII | re.IGNORECASE)
+CVE_RE = re.compile(r"(?<![A-Za-z0-9])CVE-\d{4}-\d{4,7}(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE)
 FG_IR_RE = re.compile(r"FG-IR-\d{2}-\d+")
 
 

@@ -67,7 +67,8 @@ SOURCES = {
         "name": "CISA Known Exploited Vulnerabilities",
         # 공식 피드. 실제 공격에 쓰인 것이 확인된 CVE 목록(JSON, RSS 아님)
         "rss": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
-        "parse": lambda raw: parse_kev(raw),
+        # 두 번째 인자는 KEV 전체 CVE 를 모으는 set. 다른 소스의 CVE 가 KEV 에 있는지 표시할 때 쓴다
+        "parse": lambda raw, catalog: parse_kev(raw, catalog=catalog),
         "entry_id": lambda item: item.get("cve", ""),
     },
 }
@@ -177,14 +178,22 @@ def parse_rss(xml_data) -> list[dict]:
             "pubDate": (item.findtext("pubDate") or "").strip(),
             "description": (item.findtext("description") or "").strip(),
         })
+    # 두 RSS 소스는 늘 최근 항목을 정해진 수만큼 보여 준다(KISA 10, Fortinet 50).
+    # 0건은 "새 글 없음"이 아니라 피드 이상이다. 조용히 넘기면 수집이 멈춘 것이 안 보인다.
+    if not entries:
+        raise ValueError("RSS <item> 0건 (피드 이상?)")
     return entries
 
 
-def parse_kev(raw, today: datetime.date | None = None) -> list[dict]:
+def parse_kev(raw, today: datetime.date | None = None,
+              catalog: set | None = None) -> list[dict]:
     """CISA KEV JSON → parse_rss 와 같은 모양의 항목 목록. 최근 KEV_WINDOW_DAYS 일 추가분만.
 
     구조가 바뀌면(vulnerabilities 배열 없음) ValueError 로 드러낸다. 항목 하나가 이상하면
-    그 항목만 건너뛴다(cve 가 비면 scan 이 skipped 로 센다)."""
+    그 항목만 건너뛴다(cve 가 비면 scan 이 skipped 로 센다).
+
+    catalog 를 주면 기간과 상관없이 목록 전체의 CVE 를 담는다. 끝까지 파싱한 뒤에만
+    채우므로 중간에 실패하면 비어 있다."""
     data = json.loads(_to_text(raw))
     vulns = data.get("vulnerabilities") if isinstance(data, dict) else None
     if not isinstance(vulns, list):
@@ -197,9 +206,13 @@ def parse_kev(raw, today: datetime.date | None = None) -> list[dict]:
     since = today - datetime.timedelta(days=KEV_WINDOW_DAYS - 1)  # 오늘 포함 14일
     until = today + datetime.timedelta(days=1)  # 미국 시각 기준 날짜가 하루 앞설 수 있다
     entries = []
+    seen: set[str] = set()
     for v in vulns:
         if not isinstance(v, dict):
             continue
+        cid = str(v.get("cveID", "")).strip()
+        if KEV_CVE_RE.match(cid):
+            seen.add(cid)
         try:
             added = datetime.date.fromisoformat(str(v.get("dateAdded", "")))
         except ValueError:
@@ -218,6 +231,8 @@ def parse_kev(raw, today: datetime.date | None = None) -> list[dict]:
             "pubDate": added.isoformat(),
             "description": f"{cve if valid else ''} 조치 기한 {_clean(v.get('dueDate', ''))}",
         })
+    if catalog is not None:
+        catalog.update(seen)
     return entries
 
 
@@ -262,6 +277,11 @@ def get_conn(db_path: Path = DB_PATH) -> sqlite3.Connection:
         skipped INTEGER DEFAULT 0,
         error   TEXT
     );
+    -- 마지막으로 받은 KEV 목록 전체의 CVE. 다른 소스 권고문에 "실제 악용 확인"을 표시한다.
+    -- KEV 를 못 받은 회차에는 지난 목록을 그대로 쓴다.
+    CREATE TABLE IF NOT EXISTS kev_catalog (
+        cve TEXT PRIMARY KEY
+    );
     """)
     # 기존 DB 마이그레이션: scan_log.skipped 컬럼 없으면 추가
     cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_log)")}
@@ -279,6 +299,7 @@ def scan(conn: sqlite3.Connection):
     entry_id 추출이 전건 실패(링크 포맷 변경 등)하면 조용히 넘기지 않고 오류로 기록."""
     new_ids: list[int] = []
     errors: list[str] = []
+    catalog: set[str] = set()
     for key, src in SOURCES.items():
         fetched = new = skipped = 0
         error = None
@@ -287,7 +308,8 @@ def scan(conn: sqlite3.Connection):
             if raw is None:
                 error = "404 (피드 위치 변경?)"
             else:
-                entries = src.get("parse", parse_rss)(raw)
+                parse = src.get("parse")
+                entries = parse(raw, catalog) if parse else parse_rss(raw)
                 for entry in entries:
                     entry_id = src["entry_id"](entry)
                     if not entry_id:
@@ -321,6 +343,11 @@ def scan(conn: sqlite3.Connection):
             (key, fetched, new, skipped, error))
         status = f"error={error}" if error else "ok"
         print(f"[scan] {key}: fetched={fetched} new={new} skipped={skipped} {status}")
+    if catalog:
+        # 받은 회차에만 통째로 바꾼다. 실패한 회차에 지우면 표시가 사라진다.
+        conn.execute("DELETE FROM kev_catalog")
+        conn.executemany("INSERT OR IGNORE INTO kev_catalog (cve) VALUES (?)",
+                         [(c,) for c in sorted(catalog)])
     conn.commit()
     if not new_ids:
         return [], errors
@@ -360,6 +387,61 @@ def pending_count(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM advisories WHERE notified=0").fetchone()[0]
 
 
+def mark_recovered(conn: sqlite3.Connection, keys: set[tuple[str, str]]) -> int:
+    """이슈 기록에서 되찾은 (source, entry_id) 를 이미 알린 것으로 표시한다. 바뀐 행 수를 돌려준다."""
+    before = conn.total_changes
+    conn.executemany(
+        "UPDATE advisories SET notified=1 WHERE notified=0 AND source=? AND entry_id=?",
+        sorted(keys))
+    conn.commit()
+    return conn.total_changes - before
+
+
+# ---------------------------------------------------------------- 표시
+
+KEYWORDS_ENV = "ADVISORY_KEYWORDS"
+KEYWORD_MAX = 50       # 키워드 하나의 최대 길이
+KEYWORDS_MAX = 50      # 키워드 최대 개수
+TAG_KEV = "KEV 등재"
+
+
+def load_keywords(raw: str | None = None) -> list[str]:
+    """ADVISORY_KEYWORDS (쉼표 구분) → 관심 키워드 목록. 길이와 개수에 상한을 둔다."""
+    raw = os.environ.get(KEYWORDS_ENV, "") if raw is None else raw
+    out: list[str] = []
+    for k in _LOG_CTRL_RE.sub(" ", raw).split(","):
+        k = k.strip()
+        if k and len(k) <= KEYWORD_MAX and k.lower() not in (x.lower() for x in out):
+            out.append(k)
+        if len(out) >= KEYWORDS_MAX:
+            break
+    return out
+
+
+def annotate(conn: sqlite3.Connection, rows, keywords: list[str] | None = None) -> list[dict]:
+    """알림에 쓸 행을 dict 로 바꾸고 tags 를 붙인다.
+
+    - KEV 등재: KISA, Fortinet 권고문의 CVE 중 하나라도 KEV 목록에 있으면
+    - 관심: 키워드가 제목이나 CVE 에 들어 있으면(대소문자 무시)
+    알림에서 빼지 않고 표시만 한다. 거르다 놓치는 것보다 표시하고 다 보내는 쪽을 택한다."""
+    kev = {r[0] for r in conn.execute("SELECT cve FROM kev_catalog")}
+    keywords = load_keywords() if keywords is None else keywords
+    out = []
+    for r in rows:
+        d = dict(r)
+        tags = []
+        cves = set(filter(None, (d.get("cves") or "").split(",")))
+        if d.get("source") != "KEV" and cves & kev:
+            tags.append(TAG_KEV)
+        hay = f"{d.get('title') or ''} {d.get('cves') or ''}".lower()
+        hits = [k for k in keywords if k.lower() in hay]
+        if hits:
+            tags.append("관심: " + ", ".join(hits[:3]))
+        d["tags"] = tags
+        out.append(d)
+    return out
+
+
 # ---------------------------------------------------------------- CLI
 
 _LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -374,7 +456,9 @@ def _one_line(s) -> str:
 def print_rows(rows) -> None:
     for r in rows:
         cve = f" [{_one_line(r['cves'])}]" if r["cves"] else ""
-        print(f"  - ({_one_line(r['source'])}) {_one_line(r['title'])}{cve}")
+        tags = r["tags"] if isinstance(r, dict) and r.get("tags") else []
+        mark = "".join(f"[{_one_line(t)}] " for t in tags)
+        print(f"  - ({_one_line(r['source'])}) {mark}{_one_line(r['title'])}{cve}")
         print(f"    {_one_line(r['url'])}")
 
 
@@ -392,6 +476,22 @@ def write_step_summary(rows, head: str) -> None:
             f.write("\n".join(lines) + "\n")
     except OSError as e:
         print(f"[warn] Job Summary 쓰기 실패: {e}")
+
+
+def _recover_from_issues(conn: sqlite3.Connection, new_rows):
+    """상태를 잃었을 때(빈 DB) 이미 이슈로 올린 권고문을 되찾아 다시 알리지 않게 한다.
+
+    DB 는 Actions 캐시에만 있어서 캐시가 지워지면 같은 권고문이 또 나간다. 이슈 본문에
+    남긴 표식(notify_github.LEDGER_PREFIX)이 캐시 밖의 기록 역할을 한다. 읽지 못하면
+    지금까지처럼 전부 알린다. 중복은 되돌릴 수 있지만 누락은 되돌릴 수 없다."""
+    from notify_github import recover_ledger
+    keys = recover_ledger()
+    if keys is None:
+        print("[warn] 이슈 기록을 읽지 못했다 (채널 꺼짐 또는 오류). 수집분을 그대로 알린다.")
+        return new_rows
+    n = mark_recovered(conn, keys)
+    print(f"[recover] 이슈 기록 {len(keys)}건과 대조, 이미 알린 {n}건을 큐에서 뺐다.")
+    return [r for r in new_rows if (r["source"], r["entry_id"]) not in keys]
 
 
 # 종료 코드 (모니터링/스케줄러가 $? 로 이상 감지)
@@ -452,18 +552,20 @@ def main() -> int:
             mark_notified(conn, new_rows)
             print(f"[done] seed 완료 - {len(new_rows)}건 적재 (요청대로 알림 생략)")
             return exit_code
+        if args.seed:
+            print("[warn] --seed 는 DB가 비어 있을 때만 쓴다. 이번에는 일반 실행으로 처리한다.")
         if empty:
-            print(f"[warn] DB가 비어 있었다. 수집한 {len(new_rows)}건을 전부 미발송으로 둔다.")
+            print(f"[warn] DB가 비어 있었다. 수집한 {len(new_rows)}건을 미발송으로 두고 이슈 기록과 대조한다.")
             print("[warn] 진짜 첫 실행이면 --seed 로 다시 돌려 알림 없이 적재한다.")
-            print("[warn] 첫 실행이 아니면 상태를 잃은 것이다 (캐시 삭제 등). 그대로 알린다.")
+            new_rows = _recover_from_issues(conn, new_rows)
 
-        rows = pending(conn)
+        rows = annotate(conn, pending(conn))
         total_pending = pending_count(conn)
         if not rows:
             print("[done] 신규 권고문 없음")
             return exit_code
 
-        backlog = total_pending - len(new_rows)
+        backlog = max(0, total_pending - len(new_rows))
         head = f"[done] 발송 대상 {len(rows)}건 (이번 신규 {len(new_rows)}, 이월 {backlog})"
         if total_pending > len(rows):
             head += f", {total_pending - len(rows)}건은 다음 회차로"

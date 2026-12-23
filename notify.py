@@ -12,6 +12,7 @@ import html
 import re
 import smtplib
 import ssl
+import urllib.parse
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -48,9 +49,24 @@ def mail_status() -> str:
     return "설정됨"
 
 
+def _href(url: str) -> str | None:
+    """메일 HTML 에 링크로 걸 주소. http(s) 이고 사용자 정보가 없는 것만."""
+    url = (url or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+        return None
+    return url
+
+
 def _build(rows, user: str, to: str) -> EmailMessage:
+    from notify_github import _field, _tag_summary
     msg = EmailMessage()
-    msg["Subject"] = f"[advisory-watcher] 신규 보안 권고문 {len(rows)}건"
+    msg["Subject"] = f"[advisory-watcher] 신규 보안 권고문 {len(rows)}건{_tag_summary(rows)}"
     msg["From"] = user
     msg["To"] = to
 
@@ -58,12 +74,18 @@ def _build(rows, user: str, to: str) -> EmailMessage:
     html_rows = []
     for r in rows:
         cve = f" [{r['cves']}]" if r["cves"] else ""
-        plain_lines.append(f"- ({r['source']}) {r['title']}{cve}\n  {r['url']}")
+        tags = _field(r, "tags") or []
+        mark = "".join(f"[{t}] " for t in tags)
+        plain_lines.append(f"- ({r['source']}) {mark}{r['title']}{cve}\n  {r['url']}")
+        href = _href(r["url"])
+        title = html.escape(r["title"])
+        # 피드 링크는 바깥 값이다. javascript: 같은 주소는 링크로 걸지 않는다
+        link = f"<a href='{html.escape(href, quote=True)}'>{title}</a>" if href else title
+        badge = "".join(f"<b style='color:#b91c1c'>[{html.escape(t)}]</b> " for t in tags)
         html_rows.append(
             "<tr>"
             f"<td style='padding:6px 10px;white-space:nowrap'><b>{html.escape(r['source'])}</b></td>"
-            f"<td style='padding:6px 10px'><a href='{html.escape(r['url'], quote=True)}'>"
-            f"{html.escape(r['title'])}</a>"
+            f"<td style='padding:6px 10px'>{badge}{link}"
             + (f"<br><small>{html.escape(r['cves'])}</small>" if r["cves"] else "")
             + "</td>"
             f"<td style='padding:6px 10px;white-space:nowrap'>{html.escape(r['published'] or '')}</td>"
@@ -110,5 +132,7 @@ def send_new_advisories(rows):
             s.send_message(msg)
         return True
     except Exception as e:
-        print(f"[mail] 발송 실패: {e}")
+        # 예외 문구는 찍지 않는다. 수신 거부 오류 등에 주소가 들어 있어 공개 로그에 남는다
+        code = getattr(e, "smtp_code", None)
+        print(f"[mail] 발송 실패: {type(e).__name__}" + (f" (SMTP {code})" if code else ""))
         return False

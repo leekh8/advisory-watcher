@@ -11,9 +11,15 @@ GITHUB_TOKEN 만 보고 켜지 않는 이유: 로컬 셸에 토큰이 있는 사
 RSS 제목과 링크는 바깥에서 온 값이다. 이슈 본문은 마크다운으로 렌더링되므로
 그대로 넣으면 제목 하나로 표가 깨지거나, @멘션으로 남을 호출하거나,
 javascript: 같은 링크가 걸린다. 그래서 _md_text, _safe_url 을 거친다.
+
+이슈 본문 끝에는 올린 권고문의 (source, entry_id) 를 HTML 주석으로 남긴다(LEDGER_PREFIX).
+DB 가 든 Actions 캐시가 지워졌을 때 recover_ledger 가 이 기록을 읽어 같은 권고문을
+다시 알리지 않게 한다. 공개 저장소라 누구나 이슈를 열 수 있으므로, 정해진 작성자
+(ADVISORY_ISSUE_AUTHOR, 기본 github-actions[bot])가 올린 이슈만 믿는다.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -31,6 +37,19 @@ TITLE_MAX = 200
 URL_MAX = 500
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+# 캐시 밖 기록. 이슈 본문 끝의 HTML 주석 한 줄이며 렌더링된 화면에는 안 보인다.
+LEDGER_PREFIX = "<!-- advisory-watcher:ids "
+LEDGER_SUFFIX = " -->"
+# 소스 키는 코드가 정한다. entry_id 는 피드에서 오므로 주석을 닫을 수 있는 문자(>, --)를 막는다.
+LEDGER_TOKEN_RE = re.compile(r"^([A-Z]{1,20})/([A-Za-z0-9._]+(?:-[A-Za-z0-9._]+)*)$", re.ASCII)
+LEDGER_TOKEN_MAX = 120
+LEDGER_RE = re.compile(r"<!-- advisory-watcher:ids ([A-Za-z0-9._/ -]{0,60000}?) -->")
+DEFAULT_AUTHOR = "github-actions[bot]"
+RECOVER_DAYS = 120       # 이 기간 안에 갱신된 이슈만 읽는다. RSS 노출 범위와 KEV 14일을 덮는다
+RECOVER_MAX_PAGES = 10   # 100건씩 최대 1,000건
+RECOVER_MAX_KEYS = 50_000
+RESPONSE_MAX = 5 * 1024 * 1024
 _MD_SPECIAL_RE = re.compile(r"([\\`*_{}\[\]()<>#+!|~])")
 
 
@@ -92,6 +111,14 @@ def _safe_url(url: str) -> str | None:
     return url.replace("&", r"\&")
 
 
+def _field(r, key: str):
+    """dict 와 sqlite3.Row 모두에서 없는 키는 None 으로."""
+    try:
+        return r[key]
+    except (KeyError, IndexError):
+        return None
+
+
 def render_rows(rows) -> list[str]:
     """권고문 행을 마크다운 표 행으로. Job Summary 에서도 쓴다."""
     lines = []
@@ -99,6 +126,9 @@ def render_rows(rows) -> list[str]:
         title = _md_text(r["title"])
         url = _safe_url(r["url"])
         cell = f"[{title}]({url})" if url else f"{title} (링크 없음)"
+        tags = _field(r, "tags") or []
+        if tags:
+            cell = " ".join(f"**{_md_text(t, 80)}**" for t in tags) + " " + cell
         cves = _md_text(r["cves"] or "", limit=300)
         published = _md_text(r["published"] or "", limit=60)
         lines.append(f"| {_md_text(r['source'], 30)} | {cell} | {cves} | {published} |")
@@ -108,23 +138,125 @@ def render_rows(rows) -> list[str]:
 TABLE_HEAD = ["| 출처 | 제목 | CVE | 게시일 |", "|---|---|---|---|"]
 
 
+def ledger_token(r) -> str | None:
+    """행 하나의 기록 토큰 'SOURCE/entry_id'. 주석에 안전하게 넣을 수 없으면 None.
+
+    None 인 행은 기록에 남지 않으므로 캐시를 잃으면 다시 알림으로 나간다(누락보다 중복)."""
+    source, entry_id = _field(r, "source"), _field(r, "entry_id")
+    if not source or not entry_id:
+        return None
+    token = f"{source}/{entry_id}"
+    if len(token) > LEDGER_TOKEN_MAX or not LEDGER_TOKEN_RE.match(token):
+        return None
+    return token
+
+
+def _ledger_line(tokens: list[str]) -> str:
+    return LEDGER_PREFIX + " ".join(tokens) + LEDGER_SUFFIX
+
+
 def build_chunks(rows) -> list[tuple[str, list]]:
     """본문 상한을 넘지 않게 표를 여러 개로 나눈다. 한 행도 버리지 않는다.
 
-    (본문, 그 본문에 들어간 행) 묶음을 돌려준다. 묶음별로 큐에서 빼기 위해서다."""
+    (본문, 그 본문에 들어간 행) 묶음을 돌려준다. 묶음별로 큐에서 빼기 위해서다.
+    본문 끝의 기록 주석 길이도 상한에 넣어 센다."""
     chunks: list[tuple[str, list]] = []
-    head_size = sum(len(x) + 1 for x in TABLE_HEAD)
-    cur, cur_rows, size = list(TABLE_HEAD), [], head_size
+    head_size = sum(len(x) + 1 for x in TABLE_HEAD) + len(LEDGER_PREFIX) + len(LEDGER_SUFFIX) + 2
+
+    def flush(lines, part, tokens):
+        body = "\n".join(lines)
+        if tokens:
+            body += "\n\n" + _ledger_line(tokens)
+        chunks.append((body, part))
+
+    cur, cur_rows, tokens, size = list(TABLE_HEAD), [], [], head_size
     for r, line in zip(rows, render_rows(rows)):
-        if size + len(line) + 1 > BODY_LIMIT and cur_rows:
-            chunks.append(("\n".join(cur), cur_rows))
-            cur, cur_rows, size = list(TABLE_HEAD), [], head_size
+        token = ledger_token(r)
+        add = len(line) + 1 + (len(token) + 1 if token else 0)
+        if size + add > BODY_LIMIT and cur_rows:
+            flush(cur, cur_rows, tokens)
+            cur, cur_rows, tokens, size = list(TABLE_HEAD), [], [], head_size
         cur.append(line)
         cur_rows.append(r)
-        size += len(line) + 1
+        if token:
+            tokens.append(token)
+        size += add
     if cur_rows:
-        chunks.append(("\n".join(cur), cur_rows))
+        flush(cur, cur_rows, tokens)
     return chunks
+
+
+def parse_ledger(body: str) -> set[tuple[str, str]]:
+    """이슈 본문에서 기록 주석을 읽어 (source, entry_id) 집합으로. 형식이 틀린 토큰은 버린다."""
+    keys: set[tuple[str, str]] = set()
+    if not isinstance(body, str):
+        return keys
+    for m in LEDGER_RE.finditer(body):
+        for token in m.group(1).split():
+            if len(token) <= LEDGER_TOKEN_MAX:
+                t = LEDGER_TOKEN_RE.match(token)
+                if t:
+                    keys.add((t.group(1), t.group(2)))
+    return keys
+
+
+def _get_json(url: str, token: str):
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "advisory-watcher",
+    })
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as res:
+        data = res.read(RESPONSE_MAX + 1)
+    if len(data) > RESPONSE_MAX:
+        raise ValueError("응답이 너무 크다")
+    return json.loads(data.decode("utf-8"))
+
+
+def recover_ledger(now: datetime.datetime | None = None) -> set[tuple[str, str]] | None:
+    """이 저장소 이슈에서 이미 알린 (source, entry_id) 를 모은다.
+
+    None = 채널이 꺼졌거나 읽기에 실패. 호출부는 이때 전부 알린다.
+    정해진 작성자가 올린 이슈만 읽는다. 아무나 연 이슈에 표식을 넣어 특정 권고문의
+    알림을 막는 것을 막기 위해서다. 풀 리퀘스트도 이슈 목록에 섞여 나오므로 뺀다."""
+    cfg = _config()
+    if cfg is None:
+        return None
+    repo, token = cfg
+    if not REPO_RE.match(repo):
+        print(f"[recover] {issue_status()}")
+        return None
+    author = (os.environ.get("ADVISORY_ISSUE_AUTHOR") or DEFAULT_AUTHOR).strip()
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    since = (now - datetime.timedelta(days=RECOVER_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    keys: set[tuple[str, str]] = set()
+    try:
+        for page in range(1, RECOVER_MAX_PAGES + 1):
+            q = urllib.parse.urlencode({"state": "all", "since": since, "per_page": 100,
+                                        "page": page, "sort": "created", "direction": "desc"})
+            items = _get_json(f"{API}/repos/{repo}/issues?{q}", token)
+            if not isinstance(items, list):
+                raise ValueError("이슈 목록이 배열이 아니다")
+            for it in items:
+                if not isinstance(it, dict) or "pull_request" in it:
+                    continue
+                user = it.get("user") if isinstance(it.get("user"), dict) else {}
+                if user.get("login") != author:
+                    continue
+                keys |= parse_ledger(it.get("body"))
+                if len(keys) > RECOVER_MAX_KEYS:
+                    raise ValueError("기록이 상한을 넘는다")
+            if len(items) < 100:
+                return keys
+        print(f"[recover] 이슈를 {RECOVER_MAX_PAGES * 100}건까지만 읽었다")
+        return keys
+    except urllib.error.HTTPError as e:
+        print(f"[recover] 이슈 읽기 실패: HTTP {e.code}")
+        return None
+    except Exception as e:  # 네트워크, JSON
+        print(f"[recover] 이슈 읽기 실패: {type(e).__name__}")
+        return None
 
 
 def build_bodies(rows) -> list[str]:
@@ -150,6 +282,13 @@ def _post_issue(repo: str, token: str, title: str, body: str) -> int:
     return number
 
 
+def _tag_summary(rows) -> str:
+    kev = sum(1 for r in rows if "KEV 등재" in (_field(r, "tags") or []))
+    watch = sum(1 for r in rows if any(t.startswith("관심") for t in (_field(r, "tags") or [])))
+    parts = ([f"KEV 등재 {kev}건"] if kev else []) + ([f"관심 {watch}건"] if watch else [])
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def send_issue(rows, on_delivered=None):
     """미발송 권고문을 GitHub 이슈로 올린다. 반환값은 send_new_advisories 와 같다.
 
@@ -169,7 +308,8 @@ def send_issue(rows, on_delivered=None):
     try:
         for i, (body, part) in enumerate(chunks, 1):
             suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
-            number = _post_issue(repo, token, f"신규 보안 권고문 {len(part)}건{suffix}", body)
+            number = _post_issue(repo, token,
+                                 f"신규 보안 권고문 {len(part)}건{_tag_summary(part)}{suffix}", body)
             print(f"[issue] #{number} 생성{suffix}")
             if on_delivered is not None:
                 on_delivered(part)
